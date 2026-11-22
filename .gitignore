@@ -1,0 +1,61 @@
+# Self-Adjusting DB — Git ignore rules
+
+# ── Python bytecode ──────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+
+# ── Virtual environments ─────────────────────────────────────
+.venv/
+venv/
+env/
+ENV/
+
+# ── Build / dist ─────────────────────────────────────────────
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# ── Testing & coverage ───────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+*.xml
+
+# ── IDE / editor ─────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── Jupyter notebooks ────────────────────────────────────────
+.ipynb_checkpoints/
+
+# ── Generated benchmark data (large binary / JSON files) ─────
+# Keep the schema + scripts, but not generated run artifacts
+data/results/benchmark.db
+data/results/benchmark.db-shm
+data/results/benchmark.db-wal
+data/results/benchmark.db.bak_*
+
+# Keep generated plots in git (useful for README / reports)
+# data/results/*.png  ← intentionally NOT ignored
+
+# Keep the CSV summary
+# data/results/*.csv  ← intentionally NOT ignored
+
+# NoSQL trace files are large; ignore generated traces
+data/traces/nosql/*.json
+data/traces/nosql/_index.json
+
+# Keep real user-provided traces (put them in data/traces/)
+!data/traces/*.lis
+!data/traces/*.csv
+
+# ── macOS junk ───────────────────────────────────────────────
+.DS_Store
+Thumbs.db
