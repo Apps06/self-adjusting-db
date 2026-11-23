@@ -41,6 +41,12 @@ data/results/benchmark.db
 data/results/benchmark.db-shm
 data/results/benchmark.db-wal
 data/results/benchmark.db.bak_*
+data/results/demo_security_validation.db
+data/results/demo_security_validation.db-shm
+data/results/demo_security_validation.db-wal
+
+# Local-only demo runbook (personal presentation aid)
+docs/demo_security_validation_guide.md
 
 # Keep generated plots in git (useful for README / reports)
 # data/results/*.png  ← intentionally NOT ignored

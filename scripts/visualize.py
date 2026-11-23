@@ -12,6 +12,10 @@ import sys
 import os
 import argparse
 
+# Windows consoles default to cp1252 and crash on emoji output.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(errors="replace")
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
