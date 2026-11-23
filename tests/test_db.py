@@ -220,3 +220,103 @@ class TestNoSQLStore:
         assert replayed[0][0] == 42
         assert replayed[0][2] == "write"
 
+    def test_path_traversal_blocked(self):
+        """Security: attempting directory traversal in trace_id must raise ValueError."""
+        with pytest.raises(ValueError, match="path traversal|illegal character"):
+            self.store.insert_trace("../../malicious", [(1, "t", "read")], {})
+
+        with pytest.raises(ValueError, match="path traversal|illegal character"):
+            self.store.get_trace("../evil")
+
+        with pytest.raises(ValueError, match="path traversal|illegal character"):
+            self.store.delete_trace("..\\secret")
+
+    def test_invalid_event_structure_rejected(self):
+        """Validation: non-tuple or bad page_id events must be rejected."""
+        with pytest.raises(ValueError, match="Invalid access event"):
+            self.store.insert_trace("bad_trace", ["not_a_tuple"], {})
+
+        with pytest.raises(ValueError, match="Invalid page_id"):
+            self.store.insert_trace("bad_page", [(-5, "t", "read")], {})
+
+
+class TestDBMSValidationAndSecurity:
+    """Security and domain validation test suite for RDBMS."""
+
+    def setup_method(self):
+        self.tmpdir = tempfile.mkdtemp()
+        db_path = os.path.join(self.tmpdir, "secure_test.db")
+        self.db = RDBMSManager(db_path)
+
+    def teardown_method(self):
+        self.db.close()
+
+    def test_sql_injection_resilience(self):
+        """Parameterized queries must neutralize SQL injection attempts."""
+        evil_name = "test_policy'; DROP TABLE PAGE; --"
+        pid = self.db.upsert_policy(evil_name, "Injected policy")
+        assert pid > 0
+
+        # PAGE table must still exist and be intact
+        tables = {r[0] for r in self.db._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()}
+        assert "PAGE" in tables
+
+    def test_page_validation_rejects_negative_or_bad_type(self):
+        """Validation: page_id and size must be positive, page_type must be valid."""
+        with pytest.raises(ValueError, match="Invalid page_id"):
+            self.db.upsert_page(-1, "orders", "data", 8192)
+
+        with pytest.raises(ValueError, match="Invalid page_type"):
+            self.db.upsert_page(10, "orders", "invalid_type", 8192)
+
+        with pytest.raises(ValueError, match="Invalid size_bytes"):
+            self.db.upsert_page(10, "orders", "data", -4096)
+
+    def test_workload_validation(self):
+        """Validation: Workload dimensions must be strictly positive."""
+        with pytest.raises(ValueError, match="n_pages must be positive"):
+            self.db.insert_workload("test", n_pages=0, n_requests=100)
+
+        with pytest.raises(ValueError, match="n_requests must be positive"):
+            self.db.insert_workload("test", n_pages=100, n_requests=-1)
+
+    def test_benchmark_run_validation(self):
+        """Validation: cache size must be > 0 and ml_type must be allowed."""
+        wid = self.db.insert_workload("zipfian", 100, 100)
+        pid = self.db.upsert_policy("arc")
+
+        with pytest.raises(ValueError, match="Invalid cache_size"):
+            self.db.start_run(wid, pid, cache_size=-10)
+
+        with pytest.raises(ValueError, match="Invalid ml_type"):
+            self.db.start_run(wid, pid, cache_size=64, ml_type="unsupported_model")
+
+    def test_cascade_delete_integrity(self):
+        """Referential integrity: deleting a BENCHMARK_RUN cascades to child tables."""
+        self.db.upsert_page(1, "t", "data", 8192)
+        wid = self.db.insert_workload("random", 10, 10)
+        pid = self.db.upsert_policy("lru_k")
+        run_id = self.db.start_run(wid, pid, 16)
+
+        self.db.bulk_insert_events([(run_id, 1, "read", 1, 0)])
+        self.db.snapshot_frames(run_id, [{"page_id": 1, "is_dirty": 0, "pin_count": 0, "hotness": 0.5}])
+        self.db.insert_metrics(run_id, {"total_requests": 1, "total_hits": 1, "total_misses": 0})
+        self.db.finish_run(run_id, 10.0)
+
+        # Verify child records exist
+        assert self.db._conn.execute("SELECT COUNT(*) FROM ACCESS_EVENT WHERE run_id=?", (run_id,)).fetchone()[0] == 1
+        assert self.db._conn.execute("SELECT COUNT(*) FROM CACHE_FRAME WHERE run_id=?", (run_id,)).fetchone()[0] == 1
+        assert self.db._conn.execute("SELECT COUNT(*) FROM METRIC_SUMMARY WHERE run_id=?", (run_id,)).fetchone()[0] == 1
+
+        # Delete parent BENCHMARK_RUN
+        with self.db._tx():
+            self.db._conn.execute("DELETE FROM BENCHMARK_RUN WHERE run_id=?", (run_id,))
+
+        # Verify CASCADE cleaned up all child records
+        assert self.db._conn.execute("SELECT COUNT(*) FROM ACCESS_EVENT WHERE run_id=?", (run_id,)).fetchone()[0] == 0
+        assert self.db._conn.execute("SELECT COUNT(*) FROM CACHE_FRAME WHERE run_id=?", (run_id,)).fetchone()[0] == 0
+        assert self.db._conn.execute("SELECT COUNT(*) FROM METRIC_SUMMARY WHERE run_id=?", (run_id,)).fetchone()[0] == 0
+
+

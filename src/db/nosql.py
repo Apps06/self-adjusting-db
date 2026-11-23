@@ -20,6 +20,7 @@ use MongoDB instead of the filesystem store.
 import os
 import json
 import time
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from datetime import datetime, timezone
 
@@ -37,9 +38,9 @@ class _FilesystemStore:
     """Filesystem-backed document store (no server needed)."""
 
     def __init__(self, store_dir: str):
-        self.store_dir = store_dir
-        self.index_path = os.path.join(store_dir, "_index.json")
-        os.makedirs(store_dir, exist_ok=True)
+        self.store_dir = os.path.abspath(store_dir)
+        self.index_path = os.path.join(self.store_dir, "_index.json")
+        os.makedirs(self.store_dir, exist_ok=True)
         if os.path.exists(self.index_path):
             with open(self.index_path) as f:
                 self._index: Dict = json.load(f)
@@ -50,34 +51,49 @@ class _FilesystemStore:
         with open(self.index_path, "w") as f:
             json.dump(self._index, f, indent=2)
 
+    def _safe_path(self, trace_id: str) -> str:
+        """Validate trace_id and verify canonical directory containment (anti path-traversal)."""
+        if not trace_id or not isinstance(trace_id, str):
+            raise ValueError("trace_id must be a non-empty string")
+        if not re.match(r"^[a-zA-Z0-9_\-\.]+$", trace_id) or ".." in trace_id:
+            raise ValueError(f"Security error: invalid trace_id '{trace_id}' (path traversal or illegal character)")
+        path = os.path.abspath(os.path.join(self.store_dir, f"{trace_id}.json"))
+        if os.path.commonpath([self.store_dir, path]) != self.store_dir:
+            raise ValueError(f"Security error: path traversal escape detected for trace_id '{trace_id}'")
+        return path
+
     def insert(self, trace_id: str, events: List[AccessEvent],
                metadata: Dict) -> None:
-        path = os.path.join(self.store_dir, f"{trace_id}.json")
+        path = self._safe_path(trace_id)
+        valid_events = []
+        for e in events:
+            if not isinstance(e, (tuple, list)) or len(e) < 3:
+                raise ValueError(f"Invalid access event structure: {e}")
+            pid = e[0]
+            if not isinstance(pid, int) or pid < 0:
+                raise ValueError(f"Invalid page_id in trace: {pid}")
+            valid_events.append({"page_id": pid, "table_name": str(e[1]), "access_type": str(e[2])})
+
         doc = {
             "trace_id": trace_id,
             "metadata": metadata,
-            "event_count": len(events),
+            "event_count": len(valid_events),
             "created_at": datetime.now(timezone.utc).isoformat(),
-            "events": [
-                {"page_id": e[0], "table_name": e[1], "access_type": e[2]}
-                for e in events
-            ]
+            "events": valid_events
         }
         with open(path, "w") as f:
             json.dump(doc, f)
         self._index[trace_id] = {
             "path": path,
             "metadata": metadata,
-            "event_count": len(events),
+            "event_count": len(valid_events),
             "created_at": doc["created_at"],
         }
         self._save_index()
 
     def get(self, trace_id: str) -> Optional[Dict]:
-        if trace_id not in self._index:
-            return None
-        path = self._index[trace_id]["path"]
-        if not os.path.exists(path):
+        path = self._safe_path(trace_id)
+        if trace_id not in self._index or not os.path.exists(path):
             return None
         with open(path) as f:
             return json.load(f)
@@ -96,9 +112,9 @@ class _FilesystemStore:
         ]
 
     def delete(self, trace_id: str) -> bool:
+        path = self._safe_path(trace_id)
         if trace_id not in self._index:
             return False
-        path = self._index[trace_id]["path"]
         if os.path.exists(path):
             os.remove(path)
         del self._index[trace_id]

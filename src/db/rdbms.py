@@ -53,11 +53,11 @@ SCHEMA_SQL = """
 -- FDs: page_id → table_name, page_type, size_bytes, created_at
 -- ---------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS PAGE (
-    page_id     INTEGER PRIMARY KEY,
+    page_id     INTEGER PRIMARY KEY CHECK (page_id >= 0),
     table_name  TEXT    NOT NULL DEFAULT 'default',
     page_type   TEXT    NOT NULL DEFAULT 'data'
                         CHECK (page_type IN ('data','index','overflow','free')),
-    size_bytes  INTEGER NOT NULL DEFAULT 8192,
+    size_bytes  INTEGER NOT NULL DEFAULT 8192 CHECK (size_bytes > 0),
     created_at  TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -69,12 +69,12 @@ CREATE TABLE IF NOT EXISTS PAGE (
 CREATE TABLE IF NOT EXISTS WORKLOAD (
     workload_id     INTEGER PRIMARY KEY AUTOINCREMENT,
     name            TEXT    NOT NULL,
-    n_pages         INTEGER NOT NULL,
-    n_requests      INTEGER NOT NULL,
-    alpha           REAL    DEFAULT 1.1,
-    hot_fraction    REAL    DEFAULT 0.1,
-    hot_access_prob REAL    DEFAULT 0.9,
-    n_phases        INTEGER DEFAULT 5,
+    n_pages         INTEGER NOT NULL CHECK (n_pages > 0),
+    n_requests      INTEGER NOT NULL CHECK (n_requests > 0),
+    alpha           REAL    DEFAULT 1.1 CHECK (alpha > 0),
+    hot_fraction    REAL    DEFAULT 0.1 CHECK (hot_fraction >= 0.0 AND hot_fraction <= 1.0),
+    hot_access_prob REAL    DEFAULT 0.9 CHECK (hot_access_prob >= 0.0 AND hot_access_prob <= 1.0),
+    n_phases        INTEGER DEFAULT 5 CHECK (n_phases >= 1),
     seed            INTEGER DEFAULT 42,
     description     TEXT,
     created_at      TEXT    NOT NULL DEFAULT (datetime('now'))
@@ -87,7 +87,7 @@ CREATE TABLE IF NOT EXISTS WORKLOAD (
 -- ---------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS CACHE_POLICY (
     policy_id   INTEGER PRIMARY KEY AUTOINCREMENT,
-    name        TEXT    NOT NULL UNIQUE,
+    name        TEXT    NOT NULL UNIQUE CHECK (length(name) > 0),
     description TEXT,
     parameters  TEXT    -- JSON text: {"k": 2}  (atomic scalar TEXT column)
 );
@@ -101,11 +101,11 @@ CREATE TABLE IF NOT EXISTS CACHE_POLICY (
 -- ---------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS BENCHMARK_RUN (
     run_id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    workload_id     INTEGER NOT NULL REFERENCES WORKLOAD(workload_id),
-    policy_id       INTEGER NOT NULL REFERENCES CACHE_POLICY(policy_id),
-    cache_size      INTEGER NOT NULL,
-    use_ml          INTEGER NOT NULL DEFAULT 0,   -- 0=false, 1=true
-    ml_type         TEXT    DEFAULT NULL,          -- 'online' | 'rf' | NULL
+    workload_id     INTEGER NOT NULL REFERENCES WORKLOAD(workload_id) ON DELETE CASCADE,
+    policy_id       INTEGER NOT NULL REFERENCES CACHE_POLICY(policy_id) ON DELETE RESTRICT,
+    cache_size      INTEGER NOT NULL CHECK (cache_size > 0),
+    use_ml          INTEGER NOT NULL DEFAULT 0 CHECK (use_ml IN (0, 1)),
+    ml_type         TEXT    DEFAULT NULL CHECK (ml_type IS NULL OR ml_type IN ('online','rf')),
     start_time      TEXT    NOT NULL DEFAULT (datetime('now')),
     end_time        TEXT,
     duration_ms     REAL,
@@ -126,11 +126,11 @@ CREATE TABLE IF NOT EXISTS BENCHMARK_RUN (
 -- ---------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS ACCESS_EVENT (
     event_id    INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id      INTEGER NOT NULL REFERENCES BENCHMARK_RUN(run_id),
+    run_id      INTEGER NOT NULL REFERENCES BENCHMARK_RUN(run_id) ON DELETE CASCADE,
     page_id     INTEGER NOT NULL REFERENCES PAGE(page_id),
     access_type TEXT    CHECK (access_type IN ('read','write')),
-    is_hit      INTEGER NOT NULL,  -- 1 = cache hit, 0 = cache miss
-    sequence_no INTEGER,           -- ordinal position in the replay trace
+    is_hit      INTEGER NOT NULL CHECK (is_hit IN (0, 1)),  -- 1 = cache hit, 0 = cache miss
+    sequence_no INTEGER CHECK (sequence_no IS NULL OR sequence_no >= 0),
     timestamp   TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -148,11 +148,11 @@ CREATE TABLE IF NOT EXISTS ACCESS_EVENT (
 -- ---------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS CACHE_FRAME (
     frame_id    INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id      INTEGER NOT NULL REFERENCES BENCHMARK_RUN(run_id),
+    run_id      INTEGER NOT NULL REFERENCES BENCHMARK_RUN(run_id) ON DELETE CASCADE,
     page_id     INTEGER NOT NULL REFERENCES PAGE(page_id),
-    is_dirty    INTEGER NOT NULL DEFAULT 0,
-    pin_count   INTEGER NOT NULL DEFAULT 0,
-    hotness     REAL    NOT NULL DEFAULT 0.0,
+    is_dirty    INTEGER NOT NULL DEFAULT 0 CHECK (is_dirty IN (0, 1)),
+    pin_count   INTEGER NOT NULL DEFAULT 0 CHECK (pin_count >= 0),
+    hotness     REAL    NOT NULL DEFAULT 0.0 CHECK (hotness >= 0.0 AND hotness <= 1.0),
     snapshot_at TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -172,10 +172,10 @@ CREATE TABLE IF NOT EXISTS CACHE_FRAME (
 -- ---------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS METRIC_SUMMARY (
     metric_id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id              INTEGER NOT NULL UNIQUE REFERENCES BENCHMARK_RUN(run_id),
-    total_requests      INTEGER NOT NULL,
-    total_hits          INTEGER NOT NULL,
-    total_misses        INTEGER NOT NULL,
+    run_id              INTEGER NOT NULL UNIQUE REFERENCES BENCHMARK_RUN(run_id) ON DELETE CASCADE,
+    total_requests      INTEGER NOT NULL CHECK (total_requests >= 0),
+    total_hits          INTEGER NOT NULL CHECK (total_hits >= 0),
+    total_misses        INTEGER NOT NULL CHECK (total_misses >= 0),
     avg_latency_us      REAL,
     p50_latency_us      REAL,
     p95_latency_us      REAL,
@@ -281,6 +281,11 @@ class RDBMSManager:
     Schema is in Third Normal Form (3NF) — see SCHEMA_SQL docstrings.
     """
 
+    VALID_PAGE_TYPES = {"data", "index", "overflow", "free"}
+    VALID_STATUSES = {"running", "completed", "failed"}
+    VALID_ML_TYPES = {None, "online", "rf"}
+    VALID_ACCESS_TYPES = {"read", "write"}
+
     def __init__(self, db_path: str = "data/results/benchmark.db"):
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
         self.db_path = db_path
@@ -288,6 +293,8 @@ class RDBMSManager:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(SCHEMA_SQL)
         self._conn.commit()
 
@@ -306,21 +313,42 @@ class RDBMSManager:
 
     def upsert_page(self, page_id: int, table_name: str = "default",
                     page_type: str = "data", size_bytes: int = 8192) -> None:
-        """Insert a page record if it doesn't already exist."""
+        """Insert a page record if it doesn't already exist with validation."""
+        if not isinstance(page_id, int) or page_id < 0:
+            raise ValueError(f"Invalid page_id: {page_id} (must be non-negative integer)")
+        if page_type not in self.VALID_PAGE_TYPES:
+            raise ValueError(f"Invalid page_type: {page_type} (must be one of {self.VALID_PAGE_TYPES})")
+        if not isinstance(size_bytes, int) or size_bytes <= 0:
+            raise ValueError(f"Invalid size_bytes: {size_bytes} (must be positive integer)")
+
         with self._tx():
             self._conn.execute(
                 "INSERT OR IGNORE INTO PAGE(page_id, table_name, page_type, size_bytes) "
                 "VALUES (?,?,?,?)",
-                (page_id, table_name, page_type, size_bytes)
+                (page_id, str(table_name), page_type, size_bytes)
             )
 
     def bulk_upsert_pages(self, pages: List[Tuple]) -> None:
         """Batch upsert pages. pages: list of (page_id, table_name, page_type, size_bytes)."""
+        valid_pages = []
+        for p in pages:
+            pid = p[0]
+            tbl = str(p[1]) if len(p) > 1 else "default"
+            ptype = p[2] if len(p) > 2 else "data"
+            sz = p[3] if len(p) > 3 else 8192
+            if not isinstance(pid, int) or pid < 0:
+                raise ValueError(f"Invalid page_id in batch: {pid}")
+            if ptype not in self.VALID_PAGE_TYPES:
+                raise ValueError(f"Invalid page_type in batch: {ptype}")
+            if not isinstance(sz, int) or sz <= 0:
+                raise ValueError(f"Invalid size_bytes in batch: {sz}")
+            valid_pages.append((pid, tbl, ptype, sz))
+
         with self._tx():
             self._conn.executemany(
                 "INSERT OR IGNORE INTO PAGE(page_id, table_name, page_type, size_bytes) "
                 "VALUES (?,?,?,?)",
-                pages
+                valid_pages
             )
 
     # ------------------------------------------------------------------
@@ -329,18 +357,25 @@ class RDBMSManager:
 
     def insert_workload(self, name: str, n_pages: int, n_requests: int,
                         **kwargs) -> int:
+        if not name or not isinstance(name, str):
+            raise ValueError("Workload name must be a non-empty string")
+        if not isinstance(n_pages, int) or n_pages <= 0:
+            raise ValueError(f"n_pages must be positive integer, got {n_pages}")
+        if not isinstance(n_requests, int) or n_requests <= 0:
+            raise ValueError(f"n_requests must be positive integer, got {n_requests}")
+
         with self._tx():
             cur = self._conn.execute(
                 "INSERT INTO WORKLOAD(name, n_pages, n_requests, alpha, "
                 "hot_fraction, hot_access_prob, n_phases, seed, description) "
                 "VALUES (?,?,?,?,?,?,?,?,?)",
                 (name, n_pages, n_requests,
-                 kwargs.get("alpha", 1.1),
-                 kwargs.get("hot_fraction", 0.1),
-                 kwargs.get("hot_access_prob", 0.9),
-                 kwargs.get("n_phases", 5),
-                 kwargs.get("seed", 42),
-                 kwargs.get("description", ""))
+                 float(kwargs.get("alpha", 1.1)),
+                 float(kwargs.get("hot_fraction", 0.1)),
+                 float(kwargs.get("hot_access_prob", 0.9)),
+                 int(kwargs.get("n_phases", 5)),
+                 int(kwargs.get("seed", 42)),
+                 str(kwargs.get("description", "")))
             )
             return cur.lastrowid
 
@@ -349,13 +384,15 @@ class RDBMSManager:
     # ------------------------------------------------------------------
 
     def upsert_policy(self, name: str, description: str = "",
-                      parameters: Dict = None) -> int:
+                       parameters: Dict = None) -> int:
+        if not name or not isinstance(name, str):
+            raise ValueError("Policy name must be a non-empty string")
         params_json = json.dumps(parameters or {})
         with self._tx():
             self._conn.execute(
                 "INSERT OR IGNORE INTO CACHE_POLICY(name, description, parameters) "
                 "VALUES (?,?,?)",
-                (name, description, params_json)
+                (name, str(description), params_json)
             )
         row = self._conn.execute(
             "SELECT policy_id FROM CACHE_POLICY WHERE name=?", (name,)
@@ -368,6 +405,15 @@ class RDBMSManager:
 
     def start_run(self, workload_id: int, policy_id: int, cache_size: int,
                   use_ml: bool = False, ml_type: str = None) -> int:
+        if not isinstance(workload_id, int) or workload_id <= 0:
+            raise ValueError(f"Invalid workload_id: {workload_id}")
+        if not isinstance(policy_id, int) or policy_id <= 0:
+            raise ValueError(f"Invalid policy_id: {policy_id}")
+        if not isinstance(cache_size, int) or cache_size <= 0:
+            raise ValueError(f"Invalid cache_size: {cache_size}")
+        if ml_type not in self.VALID_ML_TYPES:
+            raise ValueError(f"Invalid ml_type: {ml_type}")
+
         with self._tx():
             cur = self._conn.execute(
                 "INSERT INTO BENCHMARK_RUN(workload_id, policy_id, cache_size, "
@@ -378,11 +424,16 @@ class RDBMSManager:
 
     def finish_run(self, run_id: int, duration_ms: float,
                    status: str = "completed") -> None:
+        if not isinstance(run_id, int) or run_id <= 0:
+            raise ValueError(f"Invalid run_id: {run_id}")
+        if status not in self.VALID_STATUSES:
+            raise ValueError(f"Invalid status: {status}")
+
         with self._tx():
             self._conn.execute(
                 "UPDATE BENCHMARK_RUN SET end_time=datetime('now'), "
                 "duration_ms=?, status=? WHERE run_id=?",
-                (duration_ms, status, run_id)
+                (float(duration_ms), status, run_id)
             )
 
     # ------------------------------------------------------------------
@@ -391,18 +442,30 @@ class RDBMSManager:
 
     def bulk_insert_events(self, events: List[Tuple]) -> None:
         """
-        Batch-insert sampled access events.
+        Batch-insert sampled access events with validation.
 
         events: list of (run_id, page_id, access_type, is_hit, seq_no)
 
         3NF Note: table_name is NOT stored here. It lives only in PAGE.
         Use get_run_events_with_page() for a joined view.
         """
+        valid_events = []
+        for e in events:
+            rid, pid, atype, is_hit = e[0], e[1], e[2], e[3]
+            seq = e[4] if len(e) > 4 else None
+            if not isinstance(rid, int) or rid <= 0:
+                raise ValueError(f"Invalid run_id in event: {rid}")
+            if not isinstance(pid, int) or pid < 0:
+                raise ValueError(f"Invalid page_id in event: {pid}")
+            if atype not in self.VALID_ACCESS_TYPES:
+                raise ValueError(f"Invalid access_type in event: {atype}")
+            valid_events.append((rid, pid, atype, 1 if is_hit else 0, seq))
+
         with self._tx():
             self._conn.executemany(
                 "INSERT INTO ACCESS_EVENT(run_id, page_id, "
                 "access_type, is_hit, sequence_no) VALUES (?,?,?,?,?)",
-                events
+                valid_events
             )
 
     def get_run_events(self, run_id: int) -> List[Dict]:
@@ -475,12 +538,20 @@ class RDBMSManager:
 
     def insert_metrics(self, run_id: int, metrics: Dict) -> None:
         """
-        Insert raw metric counts.
+        Insert raw metric counts with domain validation.
 
         3NF Note: hit_rate and miss_rate are NOT stored — they are derived
         from total_hits / total_requests and total_misses / total_requests.
         Query V_METRIC_COMPUTED or V_RUN_SUMMARY to get the computed rates.
         """
+        if not isinstance(run_id, int) or run_id <= 0:
+            raise ValueError(f"Invalid run_id: {run_id}")
+        reqs = int(metrics.get("total_requests", 0))
+        hits = int(metrics.get("total_hits", 0))
+        misses = int(metrics.get("total_misses", 0))
+        if reqs < 0 or hits < 0 or misses < 0:
+            raise ValueError(f"Metrics counts must be non-negative: reqs={reqs}, hits={hits}, misses={misses}")
+
         with self._tx():
             self._conn.execute(
                 "INSERT OR REPLACE INTO METRIC_SUMMARY("
@@ -491,9 +562,9 @@ class RDBMSManager:
                 "ml_accuracy, extra_metrics) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run_id,
-                 metrics.get("total_requests", 0),
-                 metrics.get("total_hits", 0),
-                 metrics.get("total_misses", 0),
+                 reqs,
+                 hits,
+                 misses,
                  metrics.get("avg_latency_us"),
                  metrics.get("p50_latency_us"),
                  metrics.get("p95_latency_us"),
